@@ -297,12 +297,6 @@ class BaseEmbedding(TransformComponent, DispatcherSpanMixin):
                             val=query_embedding,
                             collection="embeddings",
                         )
-                        
-                        self.embeddings_cache.put(
-                            key=query,
-                            val={uuid.uuid4().hex: query_embedding},
-                            collection="embeddings",
-                        )
                 except Exception as e:
                     self.cache_stats.record_fallback(reason=str(e))
                     if self.rate_limiter is not None:
@@ -365,12 +359,6 @@ class BaseEmbedding(TransformComponent, DispatcherSpanMixin):
                         await self.embeddings_cache.aput(
                             key=cache_key,
                             val=query_embedding,
-                            collection="embeddings",
-                        )
-                        
-                        await self.embeddings_cache.aput(
-                            key=query,
-                            val={uuid.uuid4().hex: query_embedding},
                             collection="embeddings",
                         )
                 except Exception as e:
@@ -529,18 +517,11 @@ class BaseEmbedding(TransformComponent, DispatcherSpanMixin):
                     non_cached_unique_indices, text_embeddings, cache_keys_to_store
                 )):
                     unique_embeddings[unique_i] = text_embedding
-                    txt = unique_texts[unique_i]
                     
                     try:
                         self.embeddings_cache.put(
                             key=cache_key,
                             val=text_embedding,
-                            collection="embeddings",
-                        )
-                        
-                        self.embeddings_cache.put(
-                            key=txt,
-                            val={uuid.uuid4().hex: text_embedding},
                             collection="embeddings",
                         )
                     except Exception as e:
@@ -637,18 +618,11 @@ class BaseEmbedding(TransformComponent, DispatcherSpanMixin):
                     non_cached_unique_indices, text_embeddings, cache_keys_to_store
                 )):
                     unique_embeddings[unique_i] = text_embedding
-                    txt = unique_texts[unique_i]
                     
                     try:
                         await self.embeddings_cache.aput(
                             key=cache_key,
                             val=text_embedding,
-                            collection="embeddings",
-                        )
-                        
-                        await self.embeddings_cache.aput(
-                            key=txt,
-                            val={uuid.uuid4().hex: text_embedding},
                             collection="embeddings",
                         )
                     except Exception as e:
@@ -727,12 +701,6 @@ class BaseEmbedding(TransformComponent, DispatcherSpanMixin):
                             val=text_embedding,
                             collection="embeddings",
                         )
-                        
-                        self.embeddings_cache.put(
-                            key=text,
-                            val={uuid.uuid4().hex: text_embedding},
-                            collection="embeddings",
-                        )
                 except Exception as e:
                     self.cache_stats.record_fallback(reason=str(e))
                     if self.rate_limiter is not None:
@@ -795,12 +763,6 @@ class BaseEmbedding(TransformComponent, DispatcherSpanMixin):
                         await self.embeddings_cache.aput(
                             key=cache_key,
                             val=text_embedding,
-                            collection="embeddings",
-                        )
-                        
-                        await self.embeddings_cache.aput(
-                            key=text,
-                            val={uuid.uuid4().hex: text_embedding},
                             collection="embeddings",
                         )
                 except Exception as e:
