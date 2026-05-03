@@ -26,6 +26,12 @@ from llama_index.core.postprocessor.pii import (
     PIINodePostprocessor,
 )
 from llama_index.core.postprocessor.sbert_rerank import SentenceTransformerRerank
+from llama_index.core.postprocessor.dedup import (
+    NodeDedupPostProcessor,
+    DedupStrategy,
+    ScoreStrategy,
+    MetadataStrategy,
+)
 
 __all__ = [
     "SimilarityPostprocessor",
@@ -44,4 +50,8 @@ __all__ = [
     "SentenceTransformerRerank",
     "MetadataReplacementPostProcessor",
     "LongContextReorder",
+    "NodeDedupPostProcessor",
+    "DedupStrategy",
+    "ScoreStrategy",
+    "MetadataStrategy",
 ]
