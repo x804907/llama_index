@@ -120,53 +120,133 @@ class QueryFusionRetriever(BaseRetriever):
         https://plg.uwaterloo.ca/~gvcormac/cormacksigir09-rrf.pdf
         """
         k = 60.0  # `k` is a parameter used to control the impact of outlier rankings.
-        fused_scores = {}
-        hash_to_node = {}
-        hash_to_metadata: Dict[str, Dict] = {}
 
-        # compute reciprocal rank scores
+        all_flat_nodes: List[NodeWithScore] = []
+        node_to_rrf_score: Dict[int, float] = {}
+        node_to_provenance: Dict[int, Dict] = {}
+
         for (query_str, retriever_idx), nodes_with_scores in results.items():
-            for rank, node_with_score in enumerate(
-                sorted(nodes_with_scores, key=lambda x: x.score or 0.0, reverse=True)
-            ):
-                hash = node_with_score.node.hash
-                hash_to_node[hash] = node_with_score
-                if hash not in fused_scores:
-                    fused_scores[hash] = 0.0
-                fused_scores[hash] += 1.0 / (rank + k)
+            sorted_nodes = sorted(
+                nodes_with_scores, key=lambda x: x.score or 0.0, reverse=True
+            )
+            for rank, node_with_score in enumerate(sorted_nodes):
+                node_idx = len(all_flat_nodes)
+                all_flat_nodes.append(node_with_score)
 
-                if hash not in hash_to_metadata:
-                    hash_to_metadata[hash] = {
+                if node_idx not in node_to_rrf_score:
+                    node_to_rrf_score[node_idx] = 0.0
+                node_to_rrf_score[node_idx] += 1.0 / (rank + k)
+
+                if node_idx not in node_to_provenance:
+                    node_to_provenance[node_idx] = {
                         "_fusion_original_scores": [],
                         "_fusion_queries": [],
                         "_fusion_retriever_indices": [],
                     }
 
                 if node_with_score.score is not None:
-                    hash_to_metadata[hash]["_fusion_original_scores"].append(
+                    node_to_provenance[node_idx]["_fusion_original_scores"].append(
                         node_with_score.score
                     )
-                if query_str not in hash_to_metadata[hash]["_fusion_queries"]:
-                    hash_to_metadata[hash]["_fusion_queries"].append(query_str)
-                if retriever_idx not in hash_to_metadata[hash]["_fusion_retriever_indices"]:
-                    hash_to_metadata[hash]["_fusion_retriever_indices"].append(
+                if query_str not in node_to_provenance[node_idx]["_fusion_queries"]:
+                    node_to_provenance[node_idx]["_fusion_queries"].append(query_str)
+                if retriever_idx not in node_to_provenance[node_idx]["_fusion_retriever_indices"]:
+                    node_to_provenance[node_idx]["_fusion_retriever_indices"].append(
                         retriever_idx
                     )
 
-        # sort results
-        reranked_results = dict(
-            sorted(fused_scores.items(), key=lambda x: x[1], reverse=True)
-        )
+        parent: Dict[int, int] = {i: i for i in range(len(all_flat_nodes))}
 
-        # adjust node scores and add provenance metadata
-        reranked_nodes: List[NodeWithScore] = []
-        for hash, score in reranked_results.items():
-            original_node_with_score = hash_to_node[hash]
-            new_node = original_node_with_score.node.model_copy(deep=True)
-            new_node.metadata.update(hash_to_metadata[hash])
-            reranked_nodes.append(NodeWithScore(node=new_node, score=score))
+        def find(u: int) -> int:
+            while parent[u] != u:
+                parent[u] = parent[parent[u]]
+                u = parent[u]
+            return u
 
-        return reranked_nodes
+        def union(u: int, v: int) -> None:
+            parent[find(u)] = find(v)
+
+        node_id_to_indices: Dict[str, List[int]] = {}
+        text_to_indices: Dict[str, List[int]] = {}
+
+        for idx, node_with_score in enumerate(all_flat_nodes):
+            node = node_with_score.node
+            if node.node_id not in node_id_to_indices:
+                node_id_to_indices[node.node_id] = []
+            node_id_to_indices[node.node_id].append(idx)
+
+            if hasattr(node, "text") and node.text is not None:
+                text = node.text
+                if text not in text_to_indices:
+                    text_to_indices[text] = []
+                text_to_indices[text].append(idx)
+
+        for indices in node_id_to_indices.values():
+            if len(indices) > 1:
+                for i in range(1, len(indices)):
+                    union(indices[0], indices[i])
+
+        for indices in text_to_indices.values():
+            if len(indices) > 1:
+                for i in range(1, len(indices)):
+                    union(indices[0], indices[i])
+
+        root_to_indices: Dict[int, List[int]] = {}
+        for idx in range(len(all_flat_nodes)):
+            root = find(idx)
+            if root not in root_to_indices:
+                root_to_indices[root] = []
+            root_to_indices[root].append(idx)
+
+        result_nodes: List[NodeWithScore] = []
+
+        for indices in root_to_indices.values():
+            group_nodes = [all_flat_nodes[i] for i in indices]
+
+            best_idx = max(
+                indices,
+                key=lambda i: node_to_rrf_score.get(i, 0.0)
+            )
+            best_node_with_score = all_flat_nodes[best_idx]
+
+            final_score = sum(
+                node_to_rrf_score.get(i, 0.0) for i in indices
+            )
+
+            merged_metadata = dict(best_node_with_score.node.metadata)
+            for node_with_score in group_nodes:
+                for key, value in node_with_score.node.metadata.items():
+                    if key not in merged_metadata:
+                        merged_metadata[key] = value
+
+            provenance: Dict = {
+                "_fusion_original_scores": [],
+                "_fusion_queries": [],
+                "_fusion_retriever_indices": [],
+            }
+            for idx in indices:
+                prov = node_to_provenance[idx]
+                provenance["_fusion_original_scores"].extend(prov["_fusion_original_scores"])
+                for q in prov["_fusion_queries"]:
+                    if q not in provenance["_fusion_queries"]:
+                        provenance["_fusion_queries"].append(q)
+                for r in prov["_fusion_retriever_indices"]:
+                    if r not in provenance["_fusion_retriever_indices"]:
+                        provenance["_fusion_retriever_indices"].append(r)
+
+            merged_metadata.update(provenance)
+
+            if len(indices) > 1:
+                merged_metadata["_fusion_dedup_count"] = len(indices)
+                merged_metadata["_fusion_dedup_node_ids"] = [
+                    all_flat_nodes[i].node_id for i in indices]
+
+            new_node = best_node_with_score.node.model_copy(deep=True)
+            new_node.metadata = merged_metadata
+
+            result_nodes.append(NodeWithScore(node=new_node, score=final_score))
+
+        return sorted(result_nodes, key=lambda x: x.score or 0.0, reverse=True)
 
     def _relative_score_fusion(
         self,
@@ -174,10 +254,13 @@ class QueryFusionRetriever(BaseRetriever):
         dist_based: Optional[bool] = False,
     ) -> List[NodeWithScore]:
         """Apply relative score fusion."""
-        # MinMax scale scores of each result set (highest value becomes 1, lowest becomes 0)
-        # then scale by the weight of the retriever
+        all_flat_nodes: List[NodeWithScore] = []
+        node_to_original_score: Dict[int, Optional[float]] = {}
+        node_to_normalized_score: Dict[int, float] = {}
+        node_to_query_str: Dict[int, str] = {}
+        node_to_retriever_idx: Dict[int, int] = {}
+
         min_max_scores = {}
-        original_scores: Dict[Tuple[str, int], Dict[str, Optional[float]]] = {}
 
         for query_tuple, nodes_with_scores in results.items():
             if not nodes_with_scores:
@@ -187,7 +270,6 @@ class QueryFusionRetriever(BaseRetriever):
                 node_with_score.score or 0.0 for node_with_score in nodes_with_scores
             ]
             if dist_based:
-                # Set min and max based on mean and std dev
                 mean_score = sum(scores) / len(scores)
                 std_dev = (
                     sum((x - mean_score) ** 2 for x in scores) / len(scores)
@@ -199,70 +281,119 @@ class QueryFusionRetriever(BaseRetriever):
                 max_score = max(scores)
             min_max_scores[query_tuple] = (min_score, max_score)
 
-            original_scores[query_tuple] = {
-                node_with_score.node.hash: node_with_score.score
-                for node_with_score in nodes_with_scores
-            }
-
-        for query_tuple, nodes_with_scores in results.items():
-            for node_with_score in nodes_with_scores:
-                min_score, max_score = min_max_scores[query_tuple]
-                # Scale the score to be between 0 and 1
-                if max_score == min_score:
-                    node_with_score.score = 1.0 if max_score > 0 else 0.0
-                else:
-                    node_with_score.score = (node_with_score.score - min_score) / (
-                        max_score - min_score
-                    )
-                # Scale by the weight of the retriever
-                retriever_idx = query_tuple[1]
-                existing_score = node_with_score.score or 0.0
-                node_with_score.score = (
-                    existing_score * self._retriever_weights[retriever_idx]
-                )
-                # Divide by the number of queries
-                node_with_score.score /= self.num_queries
-
-        # Use a dict to de-duplicate nodes and track provenance
-        all_nodes: Dict[str, NodeWithScore] = {}
-        hash_to_metadata: Dict[str, Dict] = {}
-
-        # Sum scores for each node and track provenance
         for (query_str, retriever_idx), nodes_with_scores in results.items():
+            min_score, max_score = min_max_scores[(query_str, retriever_idx)]
             for node_with_score in nodes_with_scores:
-                hash = node_with_score.node.hash
+                node_idx = len(all_flat_nodes)
+                all_flat_nodes.append(node_with_score)
 
-                if hash not in hash_to_metadata:
-                    hash_to_metadata[hash] = {
-                        "_fusion_original_scores": [],
-                        "_fusion_queries": [],
-                        "_fusion_retriever_indices": [],
-                    }
+                node_to_original_score[node_idx] = node_with_score.score
+                node_to_query_str[node_idx] = query_str
+                node_to_retriever_idx[node_idx] = retriever_idx
 
-                orig_score = original_scores.get((query_str, retriever_idx), {}).get(
-                    hash
-                )
-                if orig_score is not None:
-                    hash_to_metadata[hash]["_fusion_original_scores"].append(orig_score)
-                if query_str not in hash_to_metadata[hash]["_fusion_queries"]:
-                    hash_to_metadata[hash]["_fusion_queries"].append(query_str)
-                if retriever_idx not in hash_to_metadata[hash]["_fusion_retriever_indices"]:
-                    hash_to_metadata[hash]["_fusion_retriever_indices"].append(
-                        retriever_idx
-                    )
-
-                if hash in all_nodes:
-                    cur_score = all_nodes[hash].score or 0.0
-                    all_nodes[hash].score = cur_score + (node_with_score.score or 0.0)
+                if max_score == min_score:
+                    normalized_score = 1.0 if max_score > 0 else 0.0
                 else:
-                    all_nodes[hash] = node_with_score
+                    normalized_score = (
+                        (node_with_score.score or 0.0) - min_score
+                    ) / (max_score - min_score)
 
-        # Create new nodes with merged metadata
+                normalized_score = normalized_score * self._retriever_weights[retriever_idx]
+                normalized_score /= self.num_queries
+
+                node_to_normalized_score[node_idx] = normalized_score
+
+        parent: Dict[int, int] = {i: i for i in range(len(all_flat_nodes))}
+
+        def find(u: int) -> int:
+            while parent[u] != u:
+                parent[u] = parent[parent[u]]
+                u = parent[u]
+            return u
+
+        def union(u: int, v: int) -> None:
+            parent[find(u)] = find(v)
+
+        node_id_to_indices: Dict[str, List[int]] = {}
+        text_to_indices: Dict[str, List[int]] = {}
+
+        for idx, node_with_score in enumerate(all_flat_nodes):
+            node = node_with_score.node
+            if node.node_id not in node_id_to_indices:
+                node_id_to_indices[node.node_id] = []
+            node_id_to_indices[node.node_id].append(idx)
+
+            if hasattr(node, "text") and node.text is not None:
+                text = node.text
+                if text not in text_to_indices:
+                    text_to_indices[text] = []
+                text_to_indices[text].append(idx)
+
+        for indices in node_id_to_indices.values():
+            if len(indices) > 1:
+                for i in range(1, len(indices)):
+                    union(indices[0], indices[i])
+
+        for indices in text_to_indices.values():
+            if len(indices) > 1:
+                for i in range(1, len(indices)):
+                    union(indices[0], indices[i])
+
+        root_to_indices: Dict[int, List[int]] = {}
+        for idx in range(len(all_flat_nodes)):
+            root = find(idx)
+            if root not in root_to_indices:
+                root_to_indices[root] = []
+            root_to_indices[root].append(idx)
+
         result_nodes: List[NodeWithScore] = []
-        for hash, node_with_score in all_nodes.items():
-            new_node = node_with_score.node.model_copy(deep=True)
-            new_node.metadata.update(hash_to_metadata[hash])
-            result_nodes.append(NodeWithScore(node=new_node, score=node_with_score.score))
+
+        for indices in root_to_indices.values():
+            group_nodes = [all_flat_nodes[i] for i in indices]
+
+            best_idx = max(
+                indices,
+                key=lambda i: node_to_normalized_score.get(i, 0.0)
+            )
+            best_node_with_score = all_flat_nodes[best_idx]
+
+            final_score = sum(
+                node_to_normalized_score.get(i, 0.0) for i in indices
+            )
+
+            merged_metadata = dict(best_node_with_score.node.metadata)
+            for node_with_score in group_nodes:
+                for key, value in node_with_score.node.metadata.items():
+                    if key not in merged_metadata:
+                        merged_metadata[key] = value
+
+            provenance: Dict = {
+                "_fusion_original_scores": [],
+                "_fusion_queries": [],
+                "_fusion_retriever_indices": [],
+            }
+            for idx in indices:
+                orig_score = node_to_original_score.get(idx)
+                if orig_score is not None:
+                    provenance["_fusion_original_scores"].append(orig_score)
+                q = node_to_query_str.get(idx)
+                if q is not None and q not in provenance["_fusion_queries"]:
+                    provenance["_fusion_queries"].append(q)
+                r = node_to_retriever_idx.get(idx)
+                if r is not None and r not in provenance["_fusion_retriever_indices"]:
+                    provenance["_fusion_retriever_indices"].append(r)
+
+            merged_metadata.update(provenance)
+
+            if len(indices) > 1:
+                merged_metadata["_fusion_dedup_count"] = len(indices)
+                merged_metadata["_fusion_dedup_node_ids"] = [
+                    all_flat_nodes[i].node_id for i in indices]
+
+            new_node = best_node_with_score.node.model_copy(deep=True)
+            new_node.metadata = merged_metadata
+
+            result_nodes.append(NodeWithScore(node=new_node, score=final_score))
 
         return sorted(result_nodes, key=lambda x: x.score or 0.0, reverse=True)
 
@@ -270,46 +401,123 @@ class QueryFusionRetriever(BaseRetriever):
         self, results: Dict[Tuple[str, int], List[NodeWithScore]]
     ) -> List[NodeWithScore]:
         """Apply simple fusion."""
-        # Use a dict to de-duplicate nodes and track provenance
-        all_nodes: Dict[str, NodeWithScore] = {}
-        hash_to_metadata: Dict[str, Dict] = {}
+        all_flat_nodes: List[NodeWithScore] = []
+        node_to_provenance: Dict[int, Dict] = {}
 
         for (query_str, retriever_idx), nodes_with_scores in results.items():
             for node_with_score in nodes_with_scores:
-                hash = node_with_score.node.hash
+                node_idx = len(all_flat_nodes)
+                all_flat_nodes.append(node_with_score)
 
-                if hash not in hash_to_metadata:
-                    hash_to_metadata[hash] = {
+                if node_idx not in node_to_provenance:
+                    node_to_provenance[node_idx] = {
                         "_fusion_original_scores": [],
                         "_fusion_queries": [],
                         "_fusion_retriever_indices": [],
                     }
 
                 if node_with_score.score is not None:
-                    hash_to_metadata[hash]["_fusion_original_scores"].append(
+                    node_to_provenance[node_idx]["_fusion_original_scores"].append(
                         node_with_score.score
                     )
-                if query_str not in hash_to_metadata[hash]["_fusion_queries"]:
-                    hash_to_metadata[hash]["_fusion_queries"].append(query_str)
-                if retriever_idx not in hash_to_metadata[hash]["_fusion_retriever_indices"]:
-                    hash_to_metadata[hash]["_fusion_retriever_indices"].append(
+                if query_str not in node_to_provenance[node_idx]["_fusion_queries"]:
+                    node_to_provenance[node_idx]["_fusion_queries"].append(query_str)
+                if retriever_idx not in node_to_provenance[node_idx]["_fusion_retriever_indices"]:
+                    node_to_provenance[node_idx]["_fusion_retriever_indices"].append(
                         retriever_idx
                     )
 
-                if hash in all_nodes:
-                    max_score = max(
-                        node_with_score.score or 0.0, all_nodes[hash].score or 0.0
-                    )
-                    all_nodes[hash].score = max_score
-                else:
-                    all_nodes[hash] = node_with_score
+        parent: Dict[int, int] = {i: i for i in range(len(all_flat_nodes))}
 
-        # Create new nodes with merged metadata
+        def find(u: int) -> int:
+            while parent[u] != u:
+                parent[u] = parent[parent[u]]
+                u = parent[u]
+            return u
+
+        def union(u: int, v: int) -> None:
+            parent[find(u)] = find(v)
+
+        node_id_to_indices: Dict[str, List[int]] = {}
+        text_to_indices: Dict[str, List[int]] = {}
+
+        for idx, node_with_score in enumerate(all_flat_nodes):
+            node = node_with_score.node
+            if node.node_id not in node_id_to_indices:
+                node_id_to_indices[node.node_id] = []
+            node_id_to_indices[node.node_id].append(idx)
+
+            if hasattr(node, "text") and node.text is not None:
+                text = node.text
+                if text not in text_to_indices:
+                    text_to_indices[text] = []
+                text_to_indices[text].append(idx)
+
+        for indices in node_id_to_indices.values():
+            if len(indices) > 1:
+                for i in range(1, len(indices)):
+                    union(indices[0], indices[i])
+
+        for indices in text_to_indices.values():
+            if len(indices) > 1:
+                for i in range(1, len(indices)):
+                    union(indices[0], indices[i])
+
+        root_to_indices: Dict[int, List[int]] = {}
+        for idx in range(len(all_flat_nodes)):
+            root = find(idx)
+            if root not in root_to_indices:
+                root_to_indices[root] = []
+            root_to_indices[root].append(idx)
+
         result_nodes: List[NodeWithScore] = []
-        for hash, node_with_score in all_nodes.items():
-            new_node = node_with_score.node.model_copy(deep=True)
-            new_node.metadata.update(hash_to_metadata[hash])
-            result_nodes.append(NodeWithScore(node=new_node, score=node_with_score.score))
+
+        for indices in root_to_indices.values():
+            group_nodes = [all_flat_nodes[i] for i in indices]
+
+            best_idx = max(
+                indices,
+                key=lambda i: all_flat_nodes[i].score or 0.0
+            )
+            best_node_with_score = all_flat_nodes[best_idx]
+
+            final_score = max(
+                (n.score or 0.0 for n in group_nodes),
+                default=0.0
+            )
+
+            merged_metadata = dict(best_node_with_score.node.metadata)
+            for node_with_score in group_nodes:
+                for key, value in node_with_score.node.metadata.items():
+                    if key not in merged_metadata:
+                        merged_metadata[key] = value
+
+            provenance: Dict = {
+                "_fusion_original_scores": [],
+                "_fusion_queries": [],
+                "_fusion_retriever_indices": [],
+            }
+            for idx in indices:
+                prov = node_to_provenance[idx]
+                provenance["_fusion_original_scores"].extend(prov["_fusion_original_scores"])
+                for q in prov["_fusion_queries"]:
+                    if q not in provenance["_fusion_queries"]:
+                        provenance["_fusion_queries"].append(q)
+                for r in prov["_fusion_retriever_indices"]:
+                    if r not in provenance["_fusion_retriever_indices"]:
+                        provenance["_fusion_retriever_indices"].append(r)
+
+            merged_metadata.update(provenance)
+
+            if len(indices) > 1:
+                merged_metadata["_fusion_dedup_count"] = len(indices)
+                merged_metadata["_fusion_dedup_node_ids"] = [
+                    all_flat_nodes[i].node_id for i in indices]
+
+            new_node = best_node_with_score.node.model_copy(deep=True)
+            new_node.metadata = merged_metadata
+
+            result_nodes.append(NodeWithScore(node=new_node, score=final_score))
 
         return sorted(result_nodes, key=lambda x: x.score or 0.0, reverse=True)
 
