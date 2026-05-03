@@ -10,8 +10,9 @@ Will support different modes, from 1) stuffing chunks into prompt,
 """
 
 import logging
+import re
 from abc import abstractmethod
-from typing import Any, Dict, Generator, List, Optional, Sequence, AsyncGenerator, Type
+from typing import Any, Dict, Generator, List, Optional, Sequence, AsyncGenerator, Type, Tuple
 
 from llama_index.core.base.response.schema import (
     RESPONSE_TYPE,
@@ -32,6 +33,7 @@ from llama_index.core.schema import (
     NodeWithScore,
     QueryBundle,
     QueryType,
+    TextNode,
 )
 from llama_index.core.settings import Settings
 from llama_index.core.types import RESPONSE_TEXT_TYPE
@@ -50,6 +52,51 @@ logger = logging.getLogger(__name__)
 QueryTextType = QueryType
 
 
+def _split_into_sentences(text: str) -> List[str]:
+    """Split text into sentences using simple regex-based approach."""
+    text = text.strip()
+    if not text:
+        return []
+    
+    sentences = re.split(r'(?<=[.!?。！？])\s+', text)
+    return [s.strip() for s in sentences if s.strip()]
+
+
+def _sentence_has_support(sentence: str, source_texts: List[str], threshold: float = 0.5) -> Tuple[bool, List[str]]:
+    """
+    Check if a sentence has support in the source texts.
+    
+    Returns a tuple of (has_support, matching_sources_content).
+    """
+    if not sentence or not source_texts:
+        return False, []
+    
+    sentence_lower = sentence.lower()
+    sentence_words = set(re.findall(r'\w+', sentence_lower))
+    
+    if not sentence_words:
+        return False, []
+    
+    matching_sources = []
+    max_overlap = 0.0
+    
+    for source_text in source_texts:
+        source_lower = source_text.lower()
+        source_words = set(re.findall(r'\w+', source_lower))
+        
+        if not source_words:
+            continue
+        
+        overlap = len(sentence_words & source_words) / len(sentence_words)
+        max_overlap = max(max_overlap, overlap)
+        
+        if overlap >= threshold:
+            matching_sources.append(source_text)
+    
+    has_support = max_overlap >= threshold
+    return has_support, matching_sources
+
+
 class BaseSynthesizer(PromptMixin, DispatcherSpanMixin):
     """Response builder class."""
 
@@ -61,6 +108,8 @@ class BaseSynthesizer(PromptMixin, DispatcherSpanMixin):
         streaming: bool = False,
         output_cls: Optional[Type[BaseModel]] = None,
         empty_response: Optional[str] = None,
+        enable_evidence_alignment: bool = False,
+        evidence_alignment_threshold: float = 0.5,
     ) -> None:
         """Init params."""
         self._llm = llm or Settings.llm
@@ -81,6 +130,8 @@ class BaseSynthesizer(PromptMixin, DispatcherSpanMixin):
         self._streaming = streaming
         self._output_cls = output_cls
         self._empty_response = empty_response or "Empty Response"
+        self._enable_evidence_alignment = enable_evidence_alignment
+        self._evidence_alignment_threshold = evidence_alignment_threshold
 
     def _empty_response_generator(self) -> Generator[str, None, None]:
         yield self._empty_response
@@ -142,6 +193,68 @@ class BaseSynthesizer(PromptMixin, DispatcherSpanMixin):
         """Get metadata for response."""
         return {node.node_id: node.metadata for node in nodes}
 
+    def _perform_evidence_alignment(
+        self,
+        response_str: str,
+        source_nodes: List[NodeWithScore],
+    ) -> str:
+        """
+        Perform evidence alignment check on the response.
+        
+        This method checks each key sentence in the response against the source nodes
+        to ensure it has supporting evidence. Unsupported sentences are marked or
+        downgraded to indicate uncertainty.
+        
+        Args:
+            response_str: The generated response text
+            source_nodes: The list of source nodes with scores
+            
+        Returns:
+            The response text with evidence alignment applied
+        """
+        if not response_str or not source_nodes:
+            return response_str
+        
+        source_texts = []
+        for node_with_score in source_nodes:
+            node = node_with_score.node
+            if isinstance(node, TextNode):
+                source_texts.append(node.text)
+            else:
+                try:
+                    content = node.get_content(metadata_mode=MetadataMode.NONE)
+                    if content:
+                        source_texts.append(content)
+                except Exception:
+                    pass
+        
+        if not source_texts:
+            return response_str
+        
+        sentences = _split_into_sentences(response_str)
+        if not sentences:
+            return response_str
+        
+        processed_sentences = []
+        for sentence in sentences:
+            has_support, _ = _sentence_has_support(
+                sentence, 
+                source_texts, 
+                self._evidence_alignment_threshold
+            )
+            
+            if has_support:
+                processed_sentences.append(sentence)
+            else:
+                if sentence.strip().endswith((".", "。", "!", "！", "?", "？")):
+                    sentence_without_end = sentence.strip()[:-1]
+                    marked_sentence = f"[不确定] {sentence_without_end}（知识库中没有明确依据）。"
+                else:
+                    marked_sentence = f"[不确定] {sentence}（知识库中没有明确依据）"
+                processed_sentences.append(marked_sentence)
+        
+        return " ".join(processed_sentences)
+
     def _prepare_response_output(
         self,
         response_str: Optional[RESPONSE_TEXT_TYPE],
@@ -151,6 +264,9 @@ class BaseSynthesizer(PromptMixin, DispatcherSpanMixin):
         response_metadata = self._get_metadata_for_response(
             [node_with_score.node for node_with_score in source_nodes]
         )
+
+        if self._enable_evidence_alignment and isinstance(response_str, str):
+            response_str = self._perform_evidence_alignment(response_str, source_nodes)
 
         if isinstance(self._llm, StructuredLLM):
             # convert string to output_cls
