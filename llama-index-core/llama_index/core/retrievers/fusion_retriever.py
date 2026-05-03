@@ -122,9 +122,10 @@ class QueryFusionRetriever(BaseRetriever):
         k = 60.0  # `k` is a parameter used to control the impact of outlier rankings.
         fused_scores = {}
         hash_to_node = {}
+        hash_to_metadata: Dict[str, Dict] = {}
 
         # compute reciprocal rank scores
-        for nodes_with_scores in results.values():
+        for (query_str, retriever_idx), nodes_with_scores in results.items():
             for rank, node_with_score in enumerate(
                 sorted(nodes_with_scores, key=lambda x: x.score or 0.0, reverse=True)
             ):
@@ -134,16 +135,36 @@ class QueryFusionRetriever(BaseRetriever):
                     fused_scores[hash] = 0.0
                 fused_scores[hash] += 1.0 / (rank + k)
 
+                if hash not in hash_to_metadata:
+                    hash_to_metadata[hash] = {
+                        "_fusion_original_scores": [],
+                        "_fusion_queries": [],
+                        "_fusion_retriever_indices": [],
+                    }
+
+                if node_with_score.score is not None:
+                    hash_to_metadata[hash]["_fusion_original_scores"].append(
+                        node_with_score.score
+                    )
+                if query_str not in hash_to_metadata[hash]["_fusion_queries"]:
+                    hash_to_metadata[hash]["_fusion_queries"].append(query_str)
+                if retriever_idx not in hash_to_metadata[hash]["_fusion_retriever_indices"]:
+                    hash_to_metadata[hash]["_fusion_retriever_indices"].append(
+                        retriever_idx
+                    )
+
         # sort results
         reranked_results = dict(
             sorted(fused_scores.items(), key=lambda x: x[1], reverse=True)
         )
 
-        # adjust node scores
+        # adjust node scores and add provenance metadata
         reranked_nodes: List[NodeWithScore] = []
         for hash, score in reranked_results.items():
-            reranked_nodes.append(hash_to_node[hash])
-            reranked_nodes[-1].score = score
+            original_node_with_score = hash_to_node[hash]
+            new_node = original_node_with_score.node.model_copy(deep=True)
+            new_node.metadata.update(hash_to_metadata[hash])
+            reranked_nodes.append(NodeWithScore(node=new_node, score=score))
 
         return reranked_nodes
 
@@ -156,6 +177,8 @@ class QueryFusionRetriever(BaseRetriever):
         # MinMax scale scores of each result set (highest value becomes 1, lowest becomes 0)
         # then scale by the weight of the retriever
         min_max_scores = {}
+        original_scores: Dict[Tuple[str, int], Dict[str, Optional[float]]] = {}
+
         for query_tuple, nodes_with_scores in results.items():
             if not nodes_with_scores:
                 min_max_scores[query_tuple] = (0.0, 0.0)
@@ -176,6 +199,11 @@ class QueryFusionRetriever(BaseRetriever):
                 max_score = max(scores)
             min_max_scores[query_tuple] = (min_score, max_score)
 
+            original_scores[query_tuple] = {
+                node_with_score.node.hash: node_with_score.score
+                for node_with_score in nodes_with_scores
+            }
+
         for query_tuple, nodes_with_scores in results.items():
             for node_with_score in nodes_with_scores:
                 min_score, max_score = min_max_scores[query_tuple]
@@ -195,30 +223,79 @@ class QueryFusionRetriever(BaseRetriever):
                 # Divide by the number of queries
                 node_with_score.score /= self.num_queries
 
-        # Use a dict to de-duplicate nodes
+        # Use a dict to de-duplicate nodes and track provenance
         all_nodes: Dict[str, NodeWithScore] = {}
+        hash_to_metadata: Dict[str, Dict] = {}
 
-        # Sum scores for each node
-        for nodes_with_scores in results.values():
+        # Sum scores for each node and track provenance
+        for (query_str, retriever_idx), nodes_with_scores in results.items():
             for node_with_score in nodes_with_scores:
                 hash = node_with_score.node.hash
+
+                if hash not in hash_to_metadata:
+                    hash_to_metadata[hash] = {
+                        "_fusion_original_scores": [],
+                        "_fusion_queries": [],
+                        "_fusion_retriever_indices": [],
+                    }
+
+                orig_score = original_scores.get((query_str, retriever_idx), {}).get(
+                    hash
+                )
+                if orig_score is not None:
+                    hash_to_metadata[hash]["_fusion_original_scores"].append(orig_score)
+                if query_str not in hash_to_metadata[hash]["_fusion_queries"]:
+                    hash_to_metadata[hash]["_fusion_queries"].append(query_str)
+                if retriever_idx not in hash_to_metadata[hash]["_fusion_retriever_indices"]:
+                    hash_to_metadata[hash]["_fusion_retriever_indices"].append(
+                        retriever_idx
+                    )
+
                 if hash in all_nodes:
                     cur_score = all_nodes[hash].score or 0.0
                     all_nodes[hash].score = cur_score + (node_with_score.score or 0.0)
                 else:
                     all_nodes[hash] = node_with_score
 
-        return sorted(all_nodes.values(), key=lambda x: x.score or 0.0, reverse=True)
+        # Create new nodes with merged metadata
+        result_nodes: List[NodeWithScore] = []
+        for hash, node_with_score in all_nodes.items():
+            new_node = node_with_score.node.model_copy(deep=True)
+            new_node.metadata.update(hash_to_metadata[hash])
+            result_nodes.append(NodeWithScore(node=new_node, score=node_with_score.score))
+
+        return sorted(result_nodes, key=lambda x: x.score or 0.0, reverse=True)
 
     def _simple_fusion(
         self, results: Dict[Tuple[str, int], List[NodeWithScore]]
     ) -> List[NodeWithScore]:
         """Apply simple fusion."""
-        # Use a dict to de-duplicate nodes
+        # Use a dict to de-duplicate nodes and track provenance
         all_nodes: Dict[str, NodeWithScore] = {}
-        for nodes_with_scores in results.values():
+        hash_to_metadata: Dict[str, Dict] = {}
+
+        for (query_str, retriever_idx), nodes_with_scores in results.items():
             for node_with_score in nodes_with_scores:
                 hash = node_with_score.node.hash
+
+                if hash not in hash_to_metadata:
+                    hash_to_metadata[hash] = {
+                        "_fusion_original_scores": [],
+                        "_fusion_queries": [],
+                        "_fusion_retriever_indices": [],
+                    }
+
+                if node_with_score.score is not None:
+                    hash_to_metadata[hash]["_fusion_original_scores"].append(
+                        node_with_score.score
+                    )
+                if query_str not in hash_to_metadata[hash]["_fusion_queries"]:
+                    hash_to_metadata[hash]["_fusion_queries"].append(query_str)
+                if retriever_idx not in hash_to_metadata[hash]["_fusion_retriever_indices"]:
+                    hash_to_metadata[hash]["_fusion_retriever_indices"].append(
+                        retriever_idx
+                    )
+
                 if hash in all_nodes:
                     max_score = max(
                         node_with_score.score or 0.0, all_nodes[hash].score or 0.0
@@ -227,7 +304,14 @@ class QueryFusionRetriever(BaseRetriever):
                 else:
                     all_nodes[hash] = node_with_score
 
-        return sorted(all_nodes.values(), key=lambda x: x.score or 0.0, reverse=True)
+        # Create new nodes with merged metadata
+        result_nodes: List[NodeWithScore] = []
+        for hash, node_with_score in all_nodes.items():
+            new_node = node_with_score.node.model_copy(deep=True)
+            new_node.metadata.update(hash_to_metadata[hash])
+            result_nodes.append(NodeWithScore(node=new_node, score=node_with_score.score))
+
+        return sorted(result_nodes, key=lambda x: x.score or 0.0, reverse=True)
 
     def _run_nested_async_queries(
         self, queries: List[QueryBundle]

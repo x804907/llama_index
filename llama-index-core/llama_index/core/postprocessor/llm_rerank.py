@@ -88,8 +88,11 @@ class LLMRerank(BaseNodePostprocessor):
 
         initial_results: List[NodeWithScore] = []
         for idx in range(0, len(nodes), self.choice_batch_size):
+            batch_start = idx
+            batch_end = idx + self.choice_batch_size
+            nodes_with_score_batch = nodes[batch_start:batch_end]
             nodes_batch = [
-                node.node for node in nodes[idx : idx + self.choice_batch_size]
+                node_with_score.node for node_with_score in nodes_with_score_batch
             ]
 
             query_str = query_bundle.query_str
@@ -107,14 +110,20 @@ class LLMRerank(BaseNodePostprocessor):
                 raw_response, len(nodes_batch)
             )
             choice_idxs = [int(choice) - 1 for choice in raw_choices]
-            choice_nodes = [nodes_batch[idx] for idx in choice_idxs]
-            relevances = relevances or [1.0 for _ in choice_nodes]
-            initial_results.extend(
-                [
-                    NodeWithScore(node=node, score=relevance)
-                    for node, relevance in zip(choice_nodes, relevances)
-                ]
-            )
+            relevances = relevances or [1.0 for _ in choice_idxs]
+
+            for choice_idx, relevance in zip(choice_idxs, relevances):
+                original_node_with_score = nodes_with_score_batch[choice_idx]
+                new_node = original_node_with_score.node.model_copy(deep=True)
+
+                if original_node_with_score.score is not None:
+                    new_node.metadata["_rerank_original_score"] = (
+                        original_node_with_score.score
+                    )
+
+                initial_results.append(
+                    NodeWithScore(node=new_node, score=relevance)
+                )
 
         return sorted(initial_results, key=lambda x: x.score or 0.0, reverse=True)[
             : self.top_n
