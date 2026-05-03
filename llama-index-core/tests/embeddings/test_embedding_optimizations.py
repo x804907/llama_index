@@ -370,7 +370,18 @@ class TestCacheStatistics:
 
 
 class TestBackwardCompatibility:
-    """Tests for backward compatibility with old cache format."""
+    """Tests for backward compatibility with old cache format (READ-ONLY).
+
+    Migration Strategy:
+    - Old cache format: key=text, value={uuid: embedding}
+    New cache format: key=embedding_type:model_name:text_hash, value=embedding
+    - The new implementation ONLY READS old format for backward compatibility
+    - The new implementation ONLY WRITES new format (to avoid cache pollution)
+    - This ensures:
+      1. Old cached embeddings can still be used (no cache miss storm)
+      2. Different models don't pollute each other's cache
+      3. Different embedding types (text/query) don't pollute each other's cache
+    """
 
     def test_old_cache_format_accepted(self):
         """Old cache format {uuid: embedding} should still be readable."""
@@ -440,8 +451,8 @@ class TestBackwardCompatibility:
         assert isinstance(cached_value, list)
         assert not isinstance(cached_value, dict)
 
-    def test_old_cache_format_written_for_compatibility(self):
-        """Old cache format {uuid: embedding} should also be written for backward compatibility."""
+    def test_old_format_not_written(self):
+        """Old cache format should NOT be written (to avoid pollution between models/types)."""
         embeddings_cache = SimpleKVStore()
         embed_model = MockEmbedding(embed_dim=4, embeddings_cache=embeddings_cache, model_name="test")
         
@@ -451,44 +462,52 @@ class TestBackwardCompatibility:
         
         cached_value_old = embeddings_cache.get(key=text, collection="embeddings")
         
-        assert isinstance(cached_value_old, dict)
-        assert len(cached_value_old) == 1
-        
-        first_key = next(iter(cached_value_old.keys()))
-        assert isinstance(cached_value_old[first_key], list)
+        assert cached_value_old is None
 
-    def test_backward_compatible_read_write_cycle(self):
-        """Full backward compatibility cycle: write new, read old; write old, read new."""
+    def test_migration_read_old_to_new(self):
+        """Migration: read old, write new.
+        
+        This tests that:
+        1. Old cached values are read (backward compatibility)
+        2. New values are written in new format
+        3. Next read hits new format
+        """
         embeddings_cache = SimpleKVStore()
         embed_model = MockEmbedding(embed_dim=4, embeddings_cache=embeddings_cache, model_name="test")
         
-        text = "Test text"
+        text = "Migration test"
+        old_embedding = [0.1, 0.2, 0.3, 0.4]
+        
+        embeddings_cache.put(
+            key=text,
+            val={"old-uuid": old_embedding},
+            collection="embeddings",
+        )
         
         call_count = 0
         def track_calls(text):
             nonlocal call_count
             call_count += 1
-            return [0.1, 0.2, 0.3, 0.4]
+            return [0.9, 0.8, 0.7, 0.6]
         
         with patch.object(embed_model, "_get_text_embedding", side_effect=track_calls):
-            embed_model.get_text_embedding(text)
-        
-        assert call_count == 1
+            result1 = embed_model.get_text_embedding(text)
+            
+            assert call_count == 0
+            assert result1 == old_embedding
         
         new_cache_key = _get_new_cache_key(text, "test")
         cached_new = embeddings_cache.get(key=new_cache_key, collection="embeddings")
         cached_old = embeddings_cache.get(key=text, collection="embeddings")
         
-        assert cached_new == [0.1, 0.2, 0.3, 0.4]
-        assert isinstance(cached_old, dict)
-        
-        first_key = next(iter(cached_old.keys()))
-        assert cached_old[first_key] == [0.1, 0.2, 0.3, 0.4]
+        assert cached_new == old_embedding
+        assert cached_old is None
         
         with patch.object(embed_model, "_get_text_embedding", side_effect=track_calls):
-            embed_model.get_text_embedding(text)
-        
-        assert call_count == 1
+            result2 = embed_model.get_text_embedding(text)
+            
+            assert call_count == 0
+            assert result2 == old_embedding
 
 
 class TestCacheErrorFallback:
@@ -628,3 +647,131 @@ class TestBatchCacheIntegration:
         
         assert model1_call_count == 1
         assert model2_call_count == 1
+
+
+class TestNodeEmbeddingChain:
+    """Tests for Node -> embed_nodes -> VectorStoreIndex embedding chain.
+    
+    This test suite verifies that:
+    1. embed_nodes() checks node.embedding before computing
+    2. Duplicate Node content is deduplicated in batch
+    3. The full chain works correctly with cache
+    """
+
+    def test_embed_nodes_skips_precomputed_embeddings(self):
+        """embed_nodes should skip nodes that already have embeddings."""
+        from llama_index.core.schema import TextNode, MetadataMode
+        from llama_index.core.indices.utils import embed_nodes
+        
+        embeddings_cache = SimpleKVStore()
+        embed_model = MockEmbedding(embed_dim=4, embeddings_cache=embeddings_cache, model_name="test")
+        
+        node1 = TextNode(text="Hello world", node_id="id1")
+        node2 = TextNode(text="Another text", node_id="id2")
+        
+        node2.embedding = [0.5, 0.5, 0.5, 0.5]
+        
+        call_count = 0
+        def track_calls(texts_list):
+            nonlocal call_count
+            call_count += 1
+            return [[float(i) for i in range(4)] for _ in texts_list]
+        
+        with patch.object(embed_model, "_get_text_embeddings", side_effect=track_calls):
+            result = embed_nodes([node1, node2], embed_model)
+            
+            assert call_count == 1
+            assert len(result) == 2
+            assert "id1" in result
+            assert "id2" in result
+            assert result["id2"] == [0.5, 0.5, 0.5, 0.5]
+
+    def test_embed_nodes_deduplicates_same_content(self):
+        """embed_nodes should benefit from batch deduplication for same content."""
+        from llama_index.core.schema import TextNode, MetadataMode
+        from llama_index.core.indices.utils import embed_nodes
+        
+        embeddings_cache = SimpleKVStore()
+        embed_model = MockEmbedding(embed_dim=4, embeddings_cache=embeddings_cache, model_name="test")
+        
+        node1 = TextNode(text="Same content", node_id="id1")
+        node2 = TextNode(text="Same content", node_id="id2")
+        node3 = TextNode(text="Same content", node_id="id3")
+        node4 = TextNode(text="Different content", node_id="id4")
+        
+        call_count = 0
+        actual_texts_sent = None
+        def track_calls(texts_list):
+            nonlocal call_count, actual_texts_sent
+            call_count += 1
+            actual_texts_sent = texts_list
+            return [[float(i) for i in range(4)] for _ in texts_list]
+        
+        with patch.object(embed_model, "_get_text_embeddings", side_effect=track_calls):
+            result = embed_nodes([node1, node2, node3, node4], embed_model)
+            
+            assert call_count == 1
+            assert len(actual_texts_sent) == 2
+            assert set(actual_texts_sent) == {"Same content", "Different content"}
+            
+            assert len(result) == 4
+            assert result["id1"] == result["id2"] == result["id3"]
+            assert result["id4"] != result["id1"]
+
+    def test_full_chain_uses_cache_effectively(self):
+        """Full Node -> embed_nodes -> VectorStoreIndex chain should use cache effectively."""
+        from llama_index.core.schema import TextNode, MetadataMode
+        from llama_index.core.indices.utils import embed_nodes
+        
+        embeddings_cache = SimpleKVStore()
+        embed_model = MockEmbedding(embed_dim=4, embeddings_cache=embeddings_cache, model_name="test")
+        
+        text = "Cached text"
+        
+        cache_key = _get_new_cache_key(text, "test")
+        embeddings_cache.put(
+            key=cache_key,
+            val=[1.0, 2.0, 3.0, 4.0],
+            collection="embeddings",
+        )
+        
+        node1 = TextNode(text=text, node_id="id1")
+        
+        call_count = 0
+        def track_calls(texts_list):
+            nonlocal call_count
+            call_count += 1
+            return [[0.0, 0.0, 0.0, 0.0] for _ in texts_list]
+        
+        with patch.object(embed_model, "_get_text_embeddings", side_effect=track_calls):
+            result = embed_nodes([node1], embed_model)
+            
+            assert call_count == 0
+            assert result["id1"] == [1.0, 2.0, 3.0, 4.0]
+
+    def test_multiple_calls_same_node_idempotent(self):
+        """Multiple calls with same nodes should be idempotent (cache hits)."""
+        from llama_index.core.schema import TextNode, MetadataMode
+        from llama_index.core.indices.utils import embed_nodes
+        
+        embeddings_cache = SimpleKVStore()
+        embed_model = MockEmbedding(embed_dim=4, embeddings_cache=embeddings_cache, model_name="test")
+        
+        node1 = TextNode(text="Text A", node_id="id1")
+        node2 = TextNode(text="Text B", node_id="id2")
+        
+        call_count = 0
+        def track_calls(texts_list):
+            nonlocal call_count
+            call_count += 1
+            return [[float(i) for i in range(4)] for _ in texts_list]
+        
+        with patch.object(embed_model, "_get_text_embeddings", side_effect=track_calls):
+            result1 = embed_nodes([node1, node2], embed_model)
+            
+            assert call_count == 1
+            
+            result2 = embed_nodes([node1, node2], embed_model)
+            
+            assert call_count == 1
+            assert result1 == result2
