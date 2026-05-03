@@ -90,13 +90,19 @@ class SentenceTransformerRerank(BaseNodePostprocessor):
 
             assert len(scores) == len(nodes)
 
-            for node, score in zip(nodes, scores):
-                if self.keep_retrieval_score:
-                    # keep the retrieval score in metadata
-                    node.node.metadata["retrieval_score"] = node.score
-                node.score = score
+            new_nodes: List[NodeWithScore] = []
+            for node_with_score, score in zip(nodes, scores):
+                new_node = node_with_score.node.model_copy(deep=True)
 
-            new_nodes = sorted(nodes, key=lambda x: -x.score if x.score else 0)[
+                if self.keep_retrieval_score:
+                    new_node.metadata["retrieval_score"] = node_with_score.score
+
+                if node_with_score.score is not None:
+                    new_node.metadata["_rerank_original_score"] = node_with_score.score
+
+                new_nodes.append(NodeWithScore(node=new_node, score=score))
+
+            new_nodes = sorted(new_nodes, key=lambda x: -x.score if x.score else 0)[
                 : self.top_n
             ]
             event.on_end(payload={EventPayload.NODES: new_nodes})
