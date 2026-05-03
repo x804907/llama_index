@@ -122,17 +122,12 @@ class Refine(BaseSynthesizer):
         program_factory: Optional[
             Callable[[BasePromptTemplate], BasePydanticProgram]
         ] = None,
-        enable_evidence_alignment: bool = False,
-        evidence_alignment_threshold: float = 0.5,
     ) -> None:
         super().__init__(
             llm=llm,
             callback_manager=callback_manager,
             prompt_helper=prompt_helper,
             streaming=streaming,
-            output_cls=output_cls,
-            enable_evidence_alignment=enable_evidence_alignment,
-            evidence_alignment_threshold=evidence_alignment_threshold,
         )
         self._text_qa_template = text_qa_template or DEFAULT_TEXT_QA_PROMPT_SEL
         self._refine_template = refine_template or DEFAULT_REFINE_PROMPT_SEL

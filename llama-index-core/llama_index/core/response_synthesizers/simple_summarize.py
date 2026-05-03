@@ -20,16 +20,12 @@ class SimpleSummarize(BaseSynthesizer):
         prompt_helper: Optional[PromptHelper] = None,
         text_qa_template: Optional[BasePromptTemplate] = None,
         streaming: bool = False,
-        enable_evidence_alignment: bool = False,
-        evidence_alignment_threshold: float = 0.5,
     ) -> None:
         super().__init__(
             llm=llm,
             callback_manager=callback_manager,
             prompt_helper=prompt_helper,
             streaming=streaming,
-            enable_evidence_alignment=enable_evidence_alignment,
-            evidence_alignment_threshold=evidence_alignment_threshold,
         )
         self._text_qa_template = text_qa_template or DEFAULT_TEXT_QA_PROMPT_SEL
 
