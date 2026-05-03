@@ -37,6 +37,8 @@ class TreeSummarize(BaseSynthesizer):
         streaming: bool = False,
         use_async: bool = False,
         verbose: bool = False,
+        enable_evidence_alignment: bool = False,
+        evidence_alignment_threshold: float = 0.5,
     ) -> None:
         super().__init__(
             llm=llm,
@@ -44,6 +46,8 @@ class TreeSummarize(BaseSynthesizer):
             prompt_helper=prompt_helper,
             streaming=streaming,
             output_cls=output_cls,
+            enable_evidence_alignment=enable_evidence_alignment,
+            evidence_alignment_threshold=evidence_alignment_threshold,
         )
         self._summary_template = summary_template or DEFAULT_TREE_SUMMARIZE_PROMPT_SEL
         self._use_async = use_async
