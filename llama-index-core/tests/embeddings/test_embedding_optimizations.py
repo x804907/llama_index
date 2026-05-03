@@ -26,10 +26,10 @@ def _get_old_cache_key(text: str) -> str:
     return text
 
 
-def _get_new_cache_key(text: str, model_name: str) -> str:
-    """New cache key format (model_name + text_hash)."""
+def _get_new_cache_key(text: str, model_name: str, embedding_type: str = "text") -> str:
+    """New cache key format (embedding_type + model_name + text_hash)."""
     text_hash = sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
-    return f"{model_name}:{text_hash}"
+    return f"{embedding_type}:{model_name}:{text_hash}"
 
 
 class TestEmbeddingCacheKey:
@@ -227,7 +227,7 @@ class TestBatchDeduplication:
 
 
 class TestCacheIsolation:
-    """Tests for cache isolation between different models."""
+    """Tests for cache isolation between different models and embedding types."""
 
     def test_different_models_dont_share_cache(self):
         """Different models should not share the same cache entries."""
@@ -278,6 +278,50 @@ class TestCacheIsolation:
         
         assert result1_second == result1_first
         assert result2_second == result2_first
+
+    def test_text_and_query_embeddings_dont_share_cache(self):
+        """Text embedding and query embedding should not share cache even for same text."""
+        embeddings_cache = SimpleKVStore()
+        embed_model = MockEmbedding(
+            embed_dim=4, 
+            model_name="test-model",
+            embeddings_cache=embeddings_cache
+        )
+        
+        text = "Hello world"
+        
+        text_call_count = 0
+        query_call_count = 0
+        
+        def text_embedding(text):
+            nonlocal text_call_count
+            text_call_count += 1
+            return [0.1, 0.2, 0.3, 0.4]
+        
+        def query_embedding(query):
+            nonlocal query_call_count
+            query_call_count += 1
+            return [0.5, 0.6, 0.7, 0.8]
+        
+        with patch.object(embed_model, "_get_text_embedding", side_effect=text_embedding):
+            text_result1 = embed_model.get_text_embedding(text)
+        
+        with patch.object(embed_model, "_get_query_embedding", side_effect=query_embedding):
+            query_result1 = embed_model.get_query_embedding(text)
+        
+        assert text_result1 != query_result1
+        
+        with patch.object(embed_model, "_get_text_embedding", side_effect=text_embedding):
+            text_result2 = embed_model.get_text_embedding(text)
+        
+        with patch.object(embed_model, "_get_query_embedding", side_effect=query_embedding):
+            query_result2 = embed_model.get_query_embedding(text)
+        
+        assert text_call_count == 1
+        assert query_call_count == 1
+        
+        assert text_result2 == text_result1
+        assert query_result2 == query_result1
 
 
 class TestCacheStatistics:
@@ -355,6 +399,32 @@ class TestBackwardCompatibility:
             assert call_count == 0
             assert result == old_embedding
 
+    def test_old_cache_key_format_accepted(self):
+        """Old cache key format (just text) should still be readable."""
+        embeddings_cache = SimpleKVStore()
+        embed_model = MockEmbedding(embed_dim=4, embeddings_cache=embeddings_cache, model_name="test")
+        
+        text = "Hello"
+        old_embedding = [1.0, 2.0, 3.0, 4.0]
+        
+        embeddings_cache.put(
+            key=text,
+            val={"some-uuid": old_embedding},
+            collection="embeddings",
+        )
+        
+        call_count = 0
+        def track_calls(text):
+            nonlocal call_count
+            call_count += 1
+            return [0.0, 0.0, 0.0, 0.0]
+        
+        with patch.object(embed_model, "_get_text_embedding", side_effect=track_calls):
+            result = embed_model.get_text_embedding(text)
+            
+            assert call_count == 0
+            assert result == old_embedding
+
     def test_new_cache_format_stored(self):
         """New cache format (direct embedding list) should be stored."""
         embeddings_cache = SimpleKVStore()
@@ -369,6 +439,56 @@ class TestBackwardCompatibility:
         
         assert isinstance(cached_value, list)
         assert not isinstance(cached_value, dict)
+
+    def test_old_cache_format_written_for_compatibility(self):
+        """Old cache format {uuid: embedding} should also be written for backward compatibility."""
+        embeddings_cache = SimpleKVStore()
+        embed_model = MockEmbedding(embed_dim=4, embeddings_cache=embeddings_cache, model_name="test")
+        
+        text = "Hello"
+        
+        embed_model.get_text_embedding(text)
+        
+        cached_value_old = embeddings_cache.get(key=text, collection="embeddings")
+        
+        assert isinstance(cached_value_old, dict)
+        assert len(cached_value_old) == 1
+        
+        first_key = next(iter(cached_value_old.keys()))
+        assert isinstance(cached_value_old[first_key], list)
+
+    def test_backward_compatible_read_write_cycle(self):
+        """Full backward compatibility cycle: write new, read old; write old, read new."""
+        embeddings_cache = SimpleKVStore()
+        embed_model = MockEmbedding(embed_dim=4, embeddings_cache=embeddings_cache, model_name="test")
+        
+        text = "Test text"
+        
+        call_count = 0
+        def track_calls(text):
+            nonlocal call_count
+            call_count += 1
+            return [0.1, 0.2, 0.3, 0.4]
+        
+        with patch.object(embed_model, "_get_text_embedding", side_effect=track_calls):
+            embed_model.get_text_embedding(text)
+        
+        assert call_count == 1
+        
+        new_cache_key = _get_new_cache_key(text, "test")
+        cached_new = embeddings_cache.get(key=new_cache_key, collection="embeddings")
+        cached_old = embeddings_cache.get(key=text, collection="embeddings")
+        
+        assert cached_new == [0.1, 0.2, 0.3, 0.4]
+        assert isinstance(cached_old, dict)
+        
+        first_key = next(iter(cached_old.keys()))
+        assert cached_old[first_key] == [0.1, 0.2, 0.3, 0.4]
+        
+        with patch.object(embed_model, "_get_text_embedding", side_effect=track_calls):
+            embed_model.get_text_embedding(text)
+        
+        assert call_count == 1
 
 
 class TestCacheErrorFallback:

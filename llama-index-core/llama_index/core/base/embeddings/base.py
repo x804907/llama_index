@@ -72,21 +72,27 @@ def similarity(
         return product / norm
 
 
-def _get_embedding_cache_key(text: str, model_name: str) -> str:
+def _get_embedding_cache_key(
+    text: str, 
+    model_name: str, 
+    embedding_type: str = "text"
+) -> str:
     """
     Generate a stable cache key for embeddings.
     
     The key includes:
-    - SHA256 hash of the text content
+    - Embedding type: "text" (for document embeddings) or "query" (for query embeddings)
     - Model name
+    - SHA256 hash of the text content
     
     This ensures:
-    1. Same text with same model gets same key
+    1. Same text with same model and same type gets same key
     2. Different models don't share cache
-    3. Key is short and stable (using hash instead of full text)
+    3. Different embedding types (text vs query) don't share cache
+    4. Key is short and stable (using hash instead of full text)
     """
     text_hash = sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
-    return f"{model_name}:{text_hash}"
+    return f"{embedding_type}:{model_name}:{text_hash}"
 
 
 def _extract_embedding_from_cache_value(cached_value) -> Optional[Embedding]:
@@ -266,25 +272,35 @@ class BaseEmbedding(TransformComponent, DispatcherSpanMixin):
                 query_embedding = self._get_query_embedding(query)
             else:
                 try:
-                    cache_key = _get_embedding_cache_key(query, self.model_name)
+                    cache_key = _get_embedding_cache_key(query, self.model_name, embedding_type="query")
                     cached_emb = self.embeddings_cache.get(
                         key=cache_key, collection="embeddings"
                     )
-                    if cached_emb is not None:
-                        if isinstance(cached_emb, dict) and len(cached_emb) > 0:
-                            cached_key = next(iter(cached_emb.keys()))
-                            query_embedding = cached_emb[cached_key]
-                        else:
-                            query_embedding = cached_emb
+                    
+                    if cached_emb is None:
+                        cached_emb = self.embeddings_cache.get(
+                            key=query, collection="embeddings"
+                        )
+                    
+                    extracted_emb = _extract_embedding_from_cache_value(cached_emb)
+                    if extracted_emb is not None:
+                        query_embedding = extracted_emb
                         self.cache_stats.record_hit()
                     else:
                         self.cache_stats.record_miss()
                         if self.rate_limiter is not None:
                             self.rate_limiter.acquire()
                         query_embedding = self._get_query_embedding(query)
+                        
                         self.embeddings_cache.put(
                             key=cache_key,
                             val=query_embedding,
+                            collection="embeddings",
+                        )
+                        
+                        self.embeddings_cache.put(
+                            key=query,
+                            val={uuid.uuid4().hex: query_embedding},
                             collection="embeddings",
                         )
                 except Exception as e:
@@ -326,25 +342,35 @@ class BaseEmbedding(TransformComponent, DispatcherSpanMixin):
                 query_embedding = await self._aget_query_embedding(query)
             else:
                 try:
-                    cache_key = _get_embedding_cache_key(query, self.model_name)
+                    cache_key = _get_embedding_cache_key(query, self.model_name, embedding_type="query")
                     cached_emb = await self.embeddings_cache.aget(
                         key=cache_key, collection="embeddings"
                     )
-                    if cached_emb is not None:
-                        if isinstance(cached_emb, dict) and len(cached_emb) > 0:
-                            cached_key = next(iter(cached_emb.keys()))
-                            query_embedding = cached_emb[cached_key]
-                        else:
-                            query_embedding = cached_emb
+                    
+                    if cached_emb is None:
+                        cached_emb = await self.embeddings_cache.aget(
+                            key=query, collection="embeddings"
+                        )
+                    
+                    extracted_emb = _extract_embedding_from_cache_value(cached_emb)
+                    if extracted_emb is not None:
+                        query_embedding = extracted_emb
                         self.cache_stats.record_hit()
                     else:
                         self.cache_stats.record_miss()
                         if self.rate_limiter is not None:
                             await self.rate_limiter.async_acquire()
                         query_embedding = await self._aget_query_embedding(query)
+                        
                         await self.embeddings_cache.aput(
                             key=cache_key,
                             val=query_embedding,
+                            collection="embeddings",
+                        )
+                        
+                        await self.embeddings_cache.aput(
+                            key=query,
+                            val={uuid.uuid4().hex: query_embedding},
                             collection="embeddings",
                         )
                 except Exception as e:
@@ -459,7 +485,7 @@ class BaseEmbedding(TransformComponent, DispatcherSpanMixin):
         
         try:
             for i, txt in enumerate(texts):
-                cache_key = _get_embedding_cache_key(txt, self.model_name)
+                cache_key = _get_embedding_cache_key(txt, self.model_name, embedding_type="text")
                 cache_keys[i] = cache_key
                 
                 if txt in text_to_unique_idx:
@@ -503,11 +529,18 @@ class BaseEmbedding(TransformComponent, DispatcherSpanMixin):
                     non_cached_unique_indices, text_embeddings, cache_keys_to_store
                 )):
                     unique_embeddings[unique_i] = text_embedding
+                    txt = unique_texts[unique_i]
                     
                     try:
                         self.embeddings_cache.put(
                             key=cache_key,
                             val=text_embedding,
+                            collection="embeddings",
+                        )
+                        
+                        self.embeddings_cache.put(
+                            key=txt,
+                            val={uuid.uuid4().hex: text_embedding},
                             collection="embeddings",
                         )
                     except Exception as e:
@@ -560,7 +593,7 @@ class BaseEmbedding(TransformComponent, DispatcherSpanMixin):
         
         try:
             for i, txt in enumerate(texts):
-                cache_key = _get_embedding_cache_key(txt, self.model_name)
+                cache_key = _get_embedding_cache_key(txt, self.model_name, embedding_type="text")
                 cache_keys[i] = cache_key
                 
                 if txt in text_to_unique_idx:
@@ -604,11 +637,18 @@ class BaseEmbedding(TransformComponent, DispatcherSpanMixin):
                     non_cached_unique_indices, text_embeddings, cache_keys_to_store
                 )):
                     unique_embeddings[unique_i] = text_embedding
+                    txt = unique_texts[unique_i]
                     
                     try:
                         await self.embeddings_cache.aput(
                             key=cache_key,
                             val=text_embedding,
+                            collection="embeddings",
+                        )
+                        
+                        await self.embeddings_cache.aput(
+                            key=txt,
+                            val={uuid.uuid4().hex: text_embedding},
                             collection="embeddings",
                         )
                     except Exception as e:
@@ -662,25 +702,35 @@ class BaseEmbedding(TransformComponent, DispatcherSpanMixin):
                 text_embedding = self._get_text_embedding(text)
             else:
                 try:
-                    cache_key = _get_embedding_cache_key(text, self.model_name)
+                    cache_key = _get_embedding_cache_key(text, self.model_name, embedding_type="text")
                     cached_emb = self.embeddings_cache.get(
                         key=cache_key, collection="embeddings"
                     )
-                    if cached_emb is not None:
-                        if isinstance(cached_emb, dict) and len(cached_emb) > 0:
-                            cached_key = next(iter(cached_emb.keys()))
-                            text_embedding = cached_emb[cached_key]
-                        else:
-                            text_embedding = cached_emb
+                    
+                    if cached_emb is None:
+                        cached_emb = self.embeddings_cache.get(
+                            key=text, collection="embeddings"
+                        )
+                    
+                    extracted_emb = _extract_embedding_from_cache_value(cached_emb)
+                    if extracted_emb is not None:
+                        text_embedding = extracted_emb
                         self.cache_stats.record_hit()
                     else:
                         self.cache_stats.record_miss()
                         if self.rate_limiter is not None:
                             self.rate_limiter.acquire()
                         text_embedding = self._get_text_embedding(text)
+                        
                         self.embeddings_cache.put(
                             key=cache_key,
                             val=text_embedding,
+                            collection="embeddings",
+                        )
+                        
+                        self.embeddings_cache.put(
+                            key=text,
+                            val={uuid.uuid4().hex: text_embedding},
                             collection="embeddings",
                         )
                 except Exception as e:
@@ -722,25 +772,35 @@ class BaseEmbedding(TransformComponent, DispatcherSpanMixin):
                 text_embedding = await self._aget_text_embedding(text)
             else:
                 try:
-                    cache_key = _get_embedding_cache_key(text, self.model_name)
+                    cache_key = _get_embedding_cache_key(text, self.model_name, embedding_type="text")
                     cached_emb = await self.embeddings_cache.aget(
                         key=cache_key, collection="embeddings"
                     )
-                    if cached_emb is not None:
-                        if isinstance(cached_emb, dict) and len(cached_emb) > 0:
-                            cached_key = next(iter(cached_emb.keys()))
-                            text_embedding = cached_emb[cached_key]
-                        else:
-                            text_embedding = cached_emb
+                    
+                    if cached_emb is None:
+                        cached_emb = await self.embeddings_cache.aget(
+                            key=text, collection="embeddings"
+                        )
+                    
+                    extracted_emb = _extract_embedding_from_cache_value(cached_emb)
+                    if extracted_emb is not None:
+                        text_embedding = extracted_emb
                         self.cache_stats.record_hit()
                     else:
                         self.cache_stats.record_miss()
                         if self.rate_limiter is not None:
                             await self.rate_limiter.async_acquire()
                         text_embedding = await self._aget_text_embedding(text)
+                        
                         await self.embeddings_cache.aput(
                             key=cache_key,
                             val=text_embedding,
+                            collection="embeddings",
+                        )
+                        
+                        await self.embeddings_cache.aput(
+                            key=text,
+                            val={uuid.uuid4().hex: text_embedding},
                             collection="embeddings",
                         )
                 except Exception as e:
