@@ -1,185 +1,205 @@
+"""Tests for evidence alignment functionality."""
+
 import pytest
-from llama_index.core.llms import MockLLM
-from llama_index.core.schema import NodeWithScore, TextNode
-from llama_index.core.response_synthesizers import (
-    Refine,
-    SimpleSummarize,
-    get_response_synthesizer,
+
+from llama_index.core.response_synthesizers.evidence_alignment import (
+    EvidenceAligner,
+    EvidenceAlignmentResult,
+    SentenceEvidence,
+    _extract_citation_indices,
+    _remove_citation_markers,
+    _split_into_sentences,
 )
 
 
-class TestEvidenceAlignment:
-    """Test cases for evidence alignment check functionality."""
+class TestSentenceSplitting:
+    """Tests for sentence splitting utility."""
 
-    @pytest.fixture
-    def mock_llm(self):
-        return MockLLM()
+    def test_split_into_sentences_basic(self):
+        """Test basic sentence splitting."""
+        text = "Hello world. This is a test. How are you?"
+        sentences = _split_into_sentences(text)
+        assert len(sentences) == 3
+        assert sentences[0] == "Hello world."
+        assert sentences[1] == "This is a test."
+        assert sentences[2] == "How are you?"
 
-    @pytest.fixture
-    def source_nodes(self):
-        node1 = TextNode(
-            text="The quick brown fox jumps over the lazy dog. Foxes are known for their agility.",
-            metadata={"source": "doc1"}
-        )
-        node2 = TextNode(
-            text="Dogs are domesticated animals. They are often kept as pets.",
-            metadata={"source": "doc2"}
-        )
-        return [
-            NodeWithScore(node=node1, score=0.9),
-            NodeWithScore(node=node2, score=0.8),
-        ]
+    def test_split_into_sentences_chinese(self):
+        """Test sentence splitting with Chinese punctuation."""
+        text = "你好世界。这是一个测试。你好吗？"
+        sentences = _split_into_sentences(text)
+        assert len(sentences) == 3
+        assert sentences[0] == "你好世界。"
+        assert sentences[1] == "这是一个测试。"
+        assert sentences[2] == "你好吗？"
 
-    def test_evidence_alignment_disabled_by_default(self, mock_llm, source_nodes):
-        """Test that evidence alignment is disabled by default and old behavior is preserved."""
-        synthesizer = SimpleSummarize(llm=mock_llm)
-        
-        response = synthesizer.synthesize(
-            query="What animals are mentioned?",
-            nodes=source_nodes
-        )
-        
-        assert response.source_nodes == source_nodes
-        assert response.metadata is not None
+    def test_split_into_sentences_empty(self):
+        """Test sentence splitting with empty text."""
+        assert _split_into_sentences("") == []
+        assert _split_into_sentences("   ") == []
 
-    def test_evidence_alignment_with_supported_sentences(self, mock_llm, source_nodes):
-        """Test that sentences with evidence are preserved correctly."""
-        synthesizer = SimpleSummarize(
-            llm=mock_llm,
-            enable_evidence_alignment=True,
-        )
-        
-        synthesizer._perform_evidence_alignment = lambda response_str, nodes: response_str
-        
-        supported_text = "The quick brown fox jumps over the lazy dog."
-        result = synthesizer._perform_evidence_alignment(supported_text, source_nodes)
-        
-        assert "[不确定]" not in result
-        assert "知识库中没有明确依据" not in result
 
-    def test_evidence_alignment_with_unsupported_sentences(self, mock_llm, source_nodes):
-        """Test that sentences without evidence are marked or downgraded."""
-        synthesizer = SimpleSummarize(
-            llm=mock_llm,
-            enable_evidence_alignment=True,
-        )
-        
-        unsupported_text = "Birds can fly and build nests in trees."
-        result = synthesizer._perform_evidence_alignment(unsupported_text, source_nodes)
-        
-        assert "[不确定]" in result
-        assert "知识库中没有明确依据" in result
+class TestCitationExtraction:
+    """Tests for citation extraction utilities."""
 
-    def test_evidence_alignment_mixed_sentences(self, mock_llm, source_nodes):
-        """Test that mixed sentences (some supported, some not) are handled correctly."""
-        synthesizer = SimpleSummarize(
-            llm=mock_llm,
-            enable_evidence_alignment=True,
-        )
-        
-        mixed_text = "The quick brown fox jumps over the lazy dog. Birds can fly and build nests in trees."
-        result = synthesizer._perform_evidence_alignment(mixed_text, source_nodes)
-        
-        assert "The quick brown fox jumps over the lazy dog" in result
-        assert "[不确定]" in result
-        assert "知识库中没有明确依据" in result
+    def test_extract_citation_indices_single(self):
+        """Test extracting single citation index."""
+        sentence = "The sky is blue [1]."
+        indices = _extract_citation_indices(sentence)
+        assert indices == [1]
 
-    def test_evidence_alignment_source_nodes_preserved(self, mock_llm, source_nodes):
-        """Test that source nodes, scores, and metadata are not lost."""
-        synthesizer = SimpleSummarize(
-            llm=mock_llm,
-            enable_evidence_alignment=True,
-        )
-        
-        response = synthesizer.synthesize(
-            query="What animals are mentioned?",
-            nodes=source_nodes
-        )
-        
-        assert len(response.source_nodes) == 2
-        assert response.source_nodes[0].score == 0.9
-        assert response.source_nodes[1].score == 0.8
-        assert response.source_nodes[0].node.metadata == {"source": "doc1"}
-        assert response.source_nodes[1].node.metadata == {"source": "doc2"}
-        assert response.metadata is not None
+    def test_extract_citation_indices_multiple(self):
+        """Test extracting multiple citation indices."""
+        sentence = "The sky is blue [1], and it is also red [2] in the evening."
+        indices = _extract_citation_indices(sentence)
+        assert indices == [1, 2]
 
-    def test_evidence_alignment_with_factory(self, mock_llm, source_nodes):
-        """Test that evidence alignment works with get_response_synthesizer factory."""
-        synthesizer = get_response_synthesizer(
-            llm=mock_llm,
-            enable_evidence_alignment=True,
-            evidence_alignment_threshold=0.5,
-        )
-        
-        assert synthesizer._enable_evidence_alignment is True
-        assert synthesizer._evidence_alignment_threshold == 0.5
+    def test_extract_citation_indices_none(self):
+        """Test extracting citation indices when none exist."""
+        sentence = "The sky is blue."
+        indices = _extract_citation_indices(sentence)
+        assert indices == []
 
-    def test_evidence_alignment_threshold(self, mock_llm, source_nodes):
-        """Test that evidence alignment threshold works correctly."""
-        synthesizer_low_threshold = SimpleSummarize(
-            llm=mock_llm,
-            enable_evidence_alignment=True,
-            evidence_alignment_threshold=0.1,
-        )
-        
-        synthesizer_high_threshold = SimpleSummarize(
-            llm=mock_llm,
-            enable_evidence_alignment=True,
-            evidence_alignment_threshold=0.9,
-        )
-        
-        partial_match_text = "Foxes are quick."
-        
-        result_low = synthesizer_low_threshold._perform_evidence_alignment(
-            partial_match_text, source_nodes
-        )
-        
-        result_high = synthesizer_high_threshold._perform_evidence_alignment(
-            partial_match_text, source_nodes
-        )
-        
-        assert "[不确定]" not in result_low or "[不确定]" in result_high
+    def test_remove_citation_markers(self):
+        """Test removing citation markers from text."""
+        text = "The sky is blue [1], and it is also red [2] in the evening."
+        cleaned = _remove_citation_markers(text)
+        assert cleaned == "The sky is blue, and it is also red in the evening."
 
-    def test_evidence_alignment_empty_source_nodes(self, mock_llm):
-        """Test that evidence alignment handles empty source nodes gracefully."""
-        synthesizer = SimpleSummarize(
-            llm=mock_llm,
-            enable_evidence_alignment=True,
-        )
-        
-        empty_nodes = []
-        test_text = "Some test text."
-        
-        result = synthesizer._perform_evidence_alignment(test_text, empty_nodes)
-        
-        assert result == test_text
+    def test_remove_citation_markers_none(self):
+        """Test removing citation markers when none exist."""
+        text = "The sky is blue."
+        cleaned = _remove_citation_markers(text)
+        assert cleaned == "The sky is blue."
 
-    def test_evidence_alignment_empty_response(self, mock_llm, source_nodes):
-        """Test that evidence alignment handles empty response gracefully."""
-        synthesizer = SimpleSummarize(
-            llm=mock_llm,
-            enable_evidence_alignment=True,
-        )
-        
-        empty_text = ""
-        
-        result = synthesizer._perform_evidence_alignment(empty_text, source_nodes)
-        
-        assert result == empty_text
 
-    def test_refine_with_evidence_alignment(self, mock_llm, source_nodes):
-        """Test that Refine synthesizer works with evidence alignment."""
-        synthesizer = Refine(
-            llm=mock_llm,
-            enable_evidence_alignment=True,
+class TestEvidenceAligner:
+    """Tests for the EvidenceAligner class."""
+
+    def test_aligner_disabled(self):
+        """Test that disabled aligner returns original response."""
+        aligner = EvidenceAligner(enabled=False)
+        response_text = "The sky is blue [1]. The grass is green [2]."
+        source_nodes = []
+        source_index_to_node_id = {1: "node_1", 2: "node_2"}
+
+        result = aligner.align(response_text, source_nodes, source_index_to_node_id)
+
+        assert result.original_response == response_text
+        assert result.processed_response == response_text
+        assert result.sentence_evidences == []
+        assert result.metadata["enabled"] is False
+
+    def test_aligner_enabled_with_citations(self):
+        """Test that enabled aligner processes sentences with citations."""
+        aligner = EvidenceAligner(enabled=True)
+        response_text = "The sky is blue [1]. The grass is green [2]."
+        source_nodes = []
+        source_index_to_node_id = {1: "node_1", 2: "node_2"}
+
+        result = aligner.align(response_text, source_nodes, source_index_to_node_id)
+
+        assert len(result.sentence_evidences) == 2
+
+        assert result.sentence_evidences[0].sentence == "The sky is blue [1]."
+        assert result.sentence_evidences[0].has_support is True
+        assert result.sentence_evidences[0].supporting_source_indices == [1]
+        assert result.sentence_evidences[0].supporting_node_ids == ["node_1"]
+        assert result.sentence_evidences[0].processed_text == "The sky is blue [1]."
+
+        assert result.sentence_evidences[1].sentence == "The grass is green [2]."
+        assert result.sentence_evidences[1].has_support is True
+        assert result.sentence_evidences[1].supporting_source_indices == [2]
+        assert result.sentence_evidences[1].supporting_node_ids == ["node_2"]
+
+    def test_aligner_enabled_without_citations(self):
+        """Test that enabled aligner marks sentences without citations as uncertain."""
+        aligner = EvidenceAligner(
+            enabled=True,
+            mark_uncertain=True,
+            uncertain_prefix="[不确定] ",
+            uncertain_suffix="（知识库中没有明确依据）",
         )
-        
-        assert synthesizer._enable_evidence_alignment is True
-        
-        response = synthesizer.synthesize(
-            query="Test query",
-            nodes=source_nodes
+        response_text = "The sky is pink. The grass is purple."
+        source_nodes = []
+        source_index_to_node_id = {}
+
+        result = aligner.align(response_text, source_nodes, source_index_to_node_id)
+
+        assert len(result.sentence_evidences) == 2
+
+        assert result.sentence_evidences[0].sentence == "The sky is pink."
+        assert result.sentence_evidences[0].has_support is False
+        assert "[不确定]" in result.sentence_evidences[0].processed_text
+        assert "知识库中没有明确依据" in result.sentence_evidences[0].processed_text
+
+        assert result.sentence_evidences[1].sentence == "The grass is purple."
+        assert result.sentence_evidences[1].has_support is False
+
+    def test_aligner_mixed_sentences(self):
+        """Test that aligner handles mixed sentences correctly."""
+        aligner = EvidenceAligner(enabled=True)
+        response_text = "The sky is blue [1]. Unicorns are real."
+        source_nodes = []
+        source_index_to_node_id = {1: "node_1"}
+
+        result = aligner.align(response_text, source_nodes, source_index_to_node_id)
+
+        assert len(result.sentence_evidences) == 2
+
+        assert result.sentence_evidences[0].has_support is True
+        assert result.sentence_evidences[1].has_support is False
+
+        assert "The sky is blue [1]." in result.processed_response
+        assert "[不确定]" in result.processed_response
+
+    def test_enrich_response_metadata(self):
+        """Test enriching response metadata with alignment info."""
+        aligner = EvidenceAligner(enabled=True)
+        response_text = "The sky is blue [1]."
+        source_nodes = []
+        source_index_to_node_id = {1: "node_1"}
+
+        result = aligner.align(response_text, source_nodes, source_index_to_node_id)
+
+        original_metadata = {"existing_key": "existing_value"}
+        enriched = aligner.enrich_response_metadata(original_metadata, result)
+
+        assert enriched["existing_key"] == "existing_value"
+        assert "evidence_alignment" in enriched
+
+        ea_info = enriched["evidence_alignment"]
+        assert ea_info["original_response"] == response_text
+        assert ea_info["processed_response"] == response_text
+        assert len(ea_info["sentence_evidences"]) == 1
+        assert ea_info["stats"]["total_sentences"] == 1
+        assert ea_info["stats"]["supported_sentences"] == 1
+        assert ea_info["stats"]["unsupported_sentences"] == 0
+
+
+class TestEvidenceAlignmentResult:
+    """Tests for EvidenceAlignmentResult dataclass."""
+
+    def test_result_creation(self):
+        """Test creating an EvidenceAlignmentResult."""
+        sentence_evidence = SentenceEvidence(
+            sentence="The sky is blue [1].",
+            has_support=True,
+            supporting_source_indices=[1],
+            supporting_node_ids=["node_1"],
+            processed_text="The sky is blue [1].",
         )
-        
-        assert len(response.source_nodes) == 2
-        assert response.metadata is not None
+
+        result = EvidenceAlignmentResult(
+            original_response="The sky is blue [1].",
+            processed_response="The sky is blue [1].",
+            sentence_evidences=[sentence_evidence],
+            source_node_map={1: "node_1"},
+            metadata={"test": "value"},
+        )
+
+        assert result.original_response == "The sky is blue [1]."
+        assert result.processed_response == "The sky is blue [1]."
+        assert len(result.sentence_evidences) == 1
+        assert result.source_node_map == {1: "node_1"}
+        assert result.metadata == {"test": "value"}

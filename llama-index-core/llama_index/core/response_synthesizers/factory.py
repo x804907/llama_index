@@ -47,8 +47,6 @@ def get_response_synthesizer(
         Callable[[BasePromptTemplate], BasePydanticProgram]
     ] = None,
     verbose: bool = False,
-    enable_evidence_alignment: bool = False,
-    evidence_alignment_threshold: float = 0.5,
 ) -> BaseSynthesizer:
     """Get a response synthesizer."""
     text_qa_template = text_qa_template or DEFAULT_TEXT_QA_PROMPT_SEL
@@ -78,8 +76,6 @@ def get_response_synthesizer(
             structured_answer_filtering=structured_answer_filtering,
             program_factory=program_factory,
             verbose=verbose,
-            enable_evidence_alignment=enable_evidence_alignment,
-            evidence_alignment_threshold=evidence_alignment_threshold,
         )
     elif response_mode == ResponseMode.COMPACT:
         return CompactAndRefine(
@@ -93,8 +89,6 @@ def get_response_synthesizer(
             structured_answer_filtering=structured_answer_filtering,
             program_factory=program_factory,
             verbose=verbose,
-            enable_evidence_alignment=enable_evidence_alignment,
-            evidence_alignment_threshold=evidence_alignment_threshold,
         )
     elif response_mode == ResponseMode.TREE_SUMMARIZE:
         return TreeSummarize(
@@ -106,8 +100,6 @@ def get_response_synthesizer(
             streaming=streaming,
             use_async=use_async,
             verbose=verbose,
-            enable_evidence_alignment=enable_evidence_alignment,
-            evidence_alignment_threshold=evidence_alignment_threshold,
         )
     elif response_mode == ResponseMode.SIMPLE_SUMMARIZE:
         return SimpleSummarize(
@@ -116,8 +108,6 @@ def get_response_synthesizer(
             prompt_helper=prompt_helper,
             text_qa_template=text_qa_template,
             streaming=streaming,
-            enable_evidence_alignment=enable_evidence_alignment,
-            evidence_alignment_threshold=evidence_alignment_threshold,
         )
     elif response_mode == ResponseMode.GENERATION:
         return Generation(
@@ -126,8 +116,6 @@ def get_response_synthesizer(
             prompt_helper=prompt_helper,
             simple_template=simple_template,
             streaming=streaming,
-            enable_evidence_alignment=enable_evidence_alignment,
-            evidence_alignment_threshold=evidence_alignment_threshold,
         )
     elif response_mode == ResponseMode.ACCUMULATE:
         return Accumulate(
@@ -138,8 +126,6 @@ def get_response_synthesizer(
             output_cls=output_cls,
             streaming=streaming,
             use_async=use_async,
-            enable_evidence_alignment=enable_evidence_alignment,
-            evidence_alignment_threshold=evidence_alignment_threshold,
         )
     elif response_mode == ResponseMode.COMPACT_ACCUMULATE:
         return CompactAndAccumulate(
@@ -150,8 +136,6 @@ def get_response_synthesizer(
             output_cls=output_cls,
             streaming=streaming,
             use_async=use_async,
-            enable_evidence_alignment=enable_evidence_alignment,
-            evidence_alignment_threshold=evidence_alignment_threshold,
         )
     elif response_mode == ResponseMode.NO_TEXT:
         return NoText(

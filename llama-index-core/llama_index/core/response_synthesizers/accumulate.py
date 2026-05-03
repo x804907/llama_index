@@ -27,8 +27,6 @@ class Accumulate(BaseSynthesizer):
         output_cls: Optional[Type[BaseModel]] = None,
         streaming: bool = False,
         use_async: bool = False,
-        enable_evidence_alignment: bool = False,
-        evidence_alignment_threshold: float = 0.5,
     ) -> None:
         super().__init__(
             llm=llm,
@@ -36,8 +34,6 @@ class Accumulate(BaseSynthesizer):
             prompt_helper=prompt_helper,
             streaming=streaming,
             output_cls=output_cls,
-            enable_evidence_alignment=enable_evidence_alignment,
-            evidence_alignment_threshold=evidence_alignment_threshold,
         )
         self._text_qa_template = text_qa_template or DEFAULT_TEXT_QA_PROMPT_SEL
         self._use_async = use_async
