@@ -171,20 +171,19 @@ class CitationQueryEngine(BaseQueryEngine):
         citation_refine_template: BasePromptTemplate = CITATION_REFINE_TEMPLATE,
         retriever: Optional[BaseRetriever] = None,
         node_postprocessors: Optional[List[BaseNodePostprocessor]] = None,
-        # response synthesizer args
         response_mode: ResponseMode = ResponseMode.COMPACT,
         use_async: bool = False,
         streaming: bool = False,
-        # class-specific args
         metadata_mode: MetadataMode = MetadataMode.NONE,
+        enable_evidence_alignment: bool = False,
         **kwargs: Any,
     ) -> "CitationQueryEngine":
         """
-        Initialize a CitationQueryEngine object.".
+        Initialize a CitationQueryEngine object.
 
         Args:
-            index: (BastGPTIndex): index to use for querying
-            llm: (Optional[LLM]): LLM object to use for response generation.
+            index: BaseGPTIndex: index to use for querying
+            llm: Optional[LLM]: LLM object to use for response generation.
             citation_chunk_size (int):
                 Size of citation chunks, default=512. Useful for controlling
                 granularity of sources.
@@ -198,12 +197,14 @@ class CitationQueryEngine(BaseQueryEngine):
             retriever (BaseRetriever): A retriever object.
             node_postprocessors (Optional[List[BaseNodePostprocessor]]): A list of
                 node postprocessors.
-            verbose (bool): Whether to print out debug info.
             response_mode (ResponseMode): A ResponseMode object.
             use_async (bool): Whether to use async.
             streaming (bool): Whether to use streaming.
-            optimizer (Optional[BaseTokenUsageOptimizer]): A BaseTokenUsageOptimizer
-                object.
+            metadata_mode (MetadataMode): A MetadataMode object.
+            enable_evidence_alignment (bool): Whether to enable evidence alignment check.
+                When enabled, sentences without valid citations or without
+                actual evidence support will be marked as uncertain.
+                Default is False.
 
         """
         retriever = retriever or index.as_retriever(**kwargs)
@@ -227,6 +228,7 @@ class CitationQueryEngine(BaseQueryEngine):
             text_splitter=text_splitter,
             node_postprocessors=node_postprocessors,
             metadata_mode=metadata_mode,
+            enable_evidence_alignment=enable_evidence_alignment,
         )
 
     def _get_prompt_modules(self) -> PromptMixinType:
